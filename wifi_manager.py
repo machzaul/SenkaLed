@@ -114,38 +114,42 @@ def connect_to_ssid(ssid, psk):
 def smart_wifi_connect():
     """
     Mencari Wi-Fi yang tersedia sesuai urutan prioritas:
-    1. Cek apakah Modem 4G (4G-WiFi6-2764) tersedia -> Jika ya, hubungkan.
-    2. Jika tidak ada, cek Hotspot HP (senka) -> Hubungkan.
+    1. Selalu menguji & mengutamakan Modem 4G (4G-WiFi6-2764) terlebih dahulu.
+    2. Hanya jika Modem 4G benar-benar TIDAK BISA / TIDAK ADA, baru mencoba Hotspot HP (senka).
+    3. Jika sedang tersambung ke Hotspot HP namun Modem 4G menyala kembali, akan otomatis beralih pulang ke Modem 4G!
     """
     current = get_current_wifi_ssid()
-    known_ssids = [p["ssid"] for p in WIFI_PROFILES]
+    primary_profile = WIFI_PROFILES[0]  # Modem 4G
+    backup_profile = WIFI_PROFILES[1]   # Hotspot HP
 
-    # Jika sudah tersambung ke salah satu dan internet aktif, tidak perlu ganti
-    if current in known_ssids and check_internet():
+    # 1. Jika saat ini SUDAH tersambung ke Modem 4G dan internet lancar -> Aman, tetap di sini
+    if current == primary_profile["ssid"] and check_internet():
         return True
 
     available = get_available_ssids()
     print(f"[WiFiManager] SSID terdeteksi di sekitar: {list(available) if available else 'Memindai...'}")
 
-    # Iterasi sesuai urutan prioritas profil
-    for profile in WIFI_PROFILES:
-        target_ssid = profile["ssid"]
-        target_psk = profile["psk"]
+    # 2. SELALU UJI MODEM 4G TERLEBIH DAHULU (Prioritas Utama)
+    if not available or primary_profile["ssid"] in available:
+        print(f"[WiFiManager] Menguji koneksi ke MODEM UTAMA: '{primary_profile['ssid']}'...")
+        if connect_to_ssid(primary_profile["ssid"], primary_profile["psk"]):
+            time.sleep(2)
+            if check_internet():
+                print(f"[WiFiManager][ONLINE] Sukses tersambung ke Modem 4G '{primary_profile['ssid']}'!")
+                return True
+            else:
+                print(f"[WiFiManager][WARNING] Modem 4G terhubung tetapi internet mati/kuota habis.")
 
-        # Jika SSID terdeteksi di udara (atau jika daftar scan kosong, kita coba paksa sambung)
-        if not available or target_ssid in available:
-            print(f"[WiFiManager] Target ditemukan: '{target_ssid}' ({profile['name']}).")
-            if connect_to_ssid(target_ssid, target_psk):
-                # Verifikasi internet setelah connect
-                time.sleep(2)
-                if check_internet():
-                    print(f"[WiFiManager][ONLINE] Tersambung ke '{target_ssid}' dengan akses internet!")
-                    return True
-                else:
-                    print(f"[WiFiManager][WARNING] Tersambung ke '{target_ssid}' namun belum ada koneksi internet.")
-                    return True
+    # 3. HANYA JIKA MODEM 4G GAGAL / TIDAK ADA, UJI HOTSPOT HP CADANGAN
+    print(f"[WiFiManager] Modem 4G tidak aktif. Beralih menguji Hotspot Cadangan: '{backup_profile['ssid']}'...")
+    if not available or backup_profile["ssid"] in available:
+        if connect_to_ssid(backup_profile["ssid"], backup_profile["psk"]):
+            time.sleep(2)
+            if check_internet():
+                print(f"[WiFiManager][ONLINE] Sukses tersambung ke Hotspot HP '{backup_profile['ssid']}'!")
+                return True
 
-    print("[WiFiManager][OFFLINE] Tidak ada profil Wi-Fi (Modem/Hotspot) yang dapat dihubungi saat ini.")
+    print("[WiFiManager][OFFLINE] Tidak ada Wi-Fi (Modem / Hotspot) yang berhasil terhubung.")
     return False
 
 
