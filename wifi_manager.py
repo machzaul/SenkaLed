@@ -2,24 +2,37 @@
 """
 wifi_manager.py
 Modul pengelola koneksi Wi-Fi otomatis untuk Raspberry Pi (Debian Bookworm/Bullseye).
-- Menghubungkan secara otomatis ke SSID target (misal: modem 4G event)
-- Background auto-reconnect jika koneksi terputus
-- Mendukung NetworkManager (nmcli) dan wpa_supplicant
+Fitur Multi-Profile Failover:
+1. Prioritas Utama  : Modem 4G (SSID: 4G-WiFi6-2764, Pass: 1234567890)
+2. Prioritas Cadangan: Hotspot HP (SSID: senka, Pass: 12345678)
+Otomatis beralih (failover) jika modem mati/tidak terdeteksi,
+dan auto-reconnect berkala jika koneksi terputus.
 """
 
 import subprocess
 import time
 import threading
 
-# Konfigurasi Wi-Fi Target (dari modem 4G booth event)
-TARGET_SSID = "4G-WiFi6-2764"
-TARGET_PSK = "1234567890"
+# Daftar Profil Wi-Fi terdaftar berurutan prioritas
+WIFI_PROFILES = [
+    {
+        "name": "MODEM_4G",
+        "ssid": "4G-WiFi6-2764",
+        "psk": "1234567890",
+        "priority": 100
+    },
+    {
+        "name": "HOTSPOT_HP_CADANGAN",
+        "ssid": "senka",
+        "psk": "12345678",
+        "priority": 90
+    }
+]
 
 
 def check_internet():
     """Memeriksa apakah Raspberry Pi memiliki akses internet riil."""
     try:
-        # Coba ping DNS Google atau request ringan
         res = subprocess.run(
             ["ping", "-c", "1", "-W", "2", "8.8.8.8"],
             stdout=subprocess.DEVNULL,
@@ -32,7 +45,7 @@ def check_internet():
 
 def get_current_wifi_ssid():
     """Mendapatkan nama SSID yang sedang terhubung saat ini."""
-    # 1. Coba lewat nmcli (NetworkManager - default di Raspberry Pi OS Bookworm)
+    # 1. Coba lewat nmcli
     try:
         res = subprocess.run(
             ["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"],
@@ -58,59 +71,106 @@ def get_current_wifi_ssid():
     return None
 
 
-def connect_to_target_wifi(ssid=TARGET_SSID, psk=TARGET_PSK):
-    """Menghubungkan ke Wi-Fi target menggunakan nmcli atau wpa_cli."""
-    print(f"[WiFiManager] Memeriksa & menghubungkan ke Wi-Fi: '{ssid}'...")
-    
-    # 1. Gunakan nmcli jika tersedia (NetworkManager)
+def get_available_ssids():
+    """Memindai SSID Wi-Fi yang sedang mengudara (terdeteksi) di sekitar Raspberry Pi."""
+    found = set()
+    try:
+        res = subprocess.run(
+            ["nmcli", "-t", "-f", "SSID", "dev", "wifi", "list"],
+            capture_output=True,
+            text=True,
+            timeout=5
+        )
+        if res.returncode == 0:
+            for line in res.stdout.strip().split("\n"):
+                s = line.strip()
+                if s:
+                    found.add(s)
+    except Exception:
+        pass
+    return found
+
+
+def connect_to_ssid(ssid, psk):
+    """Menghubungkan ke SSID tertentu via nmcli."""
+    print(f"[WiFiManager] Mencoba menghubungkan ke Wi-Fi: '{ssid}'...")
     try:
         cmd = ["nmcli", "dev", "wifi", "connect", ssid, "password", psk]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         if res.returncode == 0:
-            print(f"[WiFiManager] Berhasil terhubung ke '{ssid}' via NetworkManager.")
+            print(f"[WiFiManager] Berhasil terhubung ke '{ssid}'.")
             return True
         else:
             msg = res.stderr.strip() or res.stdout.strip()
-            # Jika sudah aktif atau profil sudah ada
             if "already active" in msg.lower() or "activated" in msg.lower():
-                print(f"[WiFiManager] Koneksi '{ssid}' aktif.")
+                print(f"[WiFiManager] Koneksi '{ssid}' sudah aktif.")
                 return True
-            print(f"[WiFiManager] nmcli info: {msg}")
+            print(f"[WiFiManager] info nmcli: {msg}")
     except Exception as e:
-        print(f"[WiFiManager] nmcli error: {e}")
-
-    # 2. Fallback jika memakai wpa_cli / raspi-config
-    try:
-        cmd = ["wpa_cli", "-i", "wlan0", "reassociate"]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-    except Exception:
-        pass
-
+        print(f"[WiFiManager] error nmcli: {e}")
     return False
 
 
-def start_wifi_watchdog(ssid=TARGET_SSID, psk=TARGET_PSK, check_interval=15):
+def smart_wifi_connect():
     """
-    Menjalankan background thread pemantau Wi-Fi.
-    Jika Wi-Fi terputus atau tidak terhubung ke target, akan auto-reconnect tiap check_interval detik.
+    Mencari Wi-Fi yang tersedia sesuai urutan prioritas:
+    1. Cek apakah Modem 4G (4G-WiFi6-2764) tersedia -> Jika ya, hubungkan.
+    2. Jika tidak ada, cek Hotspot HP (senka) -> Hubungkan.
+    """
+    current = get_current_wifi_ssid()
+    known_ssids = [p["ssid"] for p in WIFI_PROFILES]
+
+    # Jika sudah tersambung ke salah satu dan internet aktif, tidak perlu ganti
+    if current in known_ssids and check_internet():
+        return True
+
+    available = get_available_ssids()
+    print(f"[WiFiManager] SSID terdeteksi di sekitar: {list(available) if available else 'Memindai...'}")
+
+    # Iterasi sesuai urutan prioritas profil
+    for profile in WIFI_PROFILES:
+        target_ssid = profile["ssid"]
+        target_psk = profile["psk"]
+
+        # Jika SSID terdeteksi di udara (atau jika daftar scan kosong, kita coba paksa sambung)
+        if not available or target_ssid in available:
+            print(f"[WiFiManager] Target ditemukan: '{target_ssid}' ({profile['name']}).")
+            if connect_to_ssid(target_ssid, target_psk):
+                # Verifikasi internet setelah connect
+                time.sleep(2)
+                if check_internet():
+                    print(f"[WiFiManager][ONLINE] Tersambung ke '{target_ssid}' dengan akses internet!")
+                    return True
+                else:
+                    print(f"[WiFiManager][WARNING] Tersambung ke '{target_ssid}' namun belum ada koneksi internet.")
+                    return True
+
+    print("[WiFiManager][OFFLINE] Tidak ada profil Wi-Fi (Modem/Hotspot) yang dapat dihubungi saat ini.")
+    return False
+
+
+def start_wifi_watchdog(check_interval=15):
+    """
+    Menjalankan background thread pemantau Wi-Fi otomatis.
+    Secara berkala memverifikasi koneksi. Jika internet mati atau Wi-Fi lepas,
+    akan otomatis mencoba modem utama lalu fallback ke hotspot 'senka'.
     """
     def watchdog_worker():
-        print(f"[WiFiManager] Watchdog aktif untuk Wi-Fi '{ssid}'.")
-        # Saat pertama kali start, cek apakah sudah tersambung
+        print("[WiFiManager] Watchdog Multi-Profile aktif (Modem 4G & Hotspot 'senka').")
+        # Coba sambungkan saat awal boot
         time.sleep(2)
-        curr = get_current_wifi_ssid()
-        if curr != ssid:
-            connect_to_target_wifi(ssid, psk)
+        smart_wifi_connect()
 
         while True:
             time.sleep(check_interval)
-            curr = get_current_wifi_ssid()
+            current = get_current_wifi_ssid()
             has_internet = check_internet()
+            known_ssids = [p["ssid"] for p in WIFI_PROFILES]
 
-            # Jika Wi-Fi lepas ATAU internet tidak bisa diakses
-            if curr != ssid or not has_internet:
-                print(f"[WiFiManager][WARNING] Wi-Fi terputus / belum terhubung ke '{ssid}' (Current: {curr}). Menghubungkan ulang...")
-                connect_to_target_wifi(ssid, psk)
+            # Jika Wi-Fi lepas atau tidak ada internet
+            if current not in known_ssids or not has_internet:
+                print(f"[WiFiManager][WATCHDOG] Koneksi internet putus / Wi-Fi lepas (Current: {current}). Memulai failover...")
+                smart_wifi_connect()
 
     thread = threading.Thread(target=watchdog_worker, daemon=True)
     thread.start()
@@ -120,4 +180,4 @@ def start_wifi_watchdog(ssid=TARGET_SSID, psk=TARGET_PSK, check_interval=15):
 if __name__ == "__main__":
     print(f"Current Wi-Fi: {get_current_wifi_ssid()}")
     print(f"Internet OK: {check_internet()}")
-    connect_to_target_wifi()
+    smart_wifi_connect()
