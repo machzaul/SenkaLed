@@ -16,7 +16,7 @@ import signal
 import threading
 from display_engine import render_senka_canvas, render_location_banner, COLOR_CYAN
 from weather_service import WeatherService
-from wifi_manager import start_wifi_watchdog, TARGET_SSID
+from wifi_manager import start_wifi_watchdog
 
 # Inisialisasi library hardware LED Matrix
 try:
