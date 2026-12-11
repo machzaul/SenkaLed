@@ -103,8 +103,9 @@ def run_senka_display():
         while True:
             try:
                 line = sys.stdin.readline()
-                if line:
-                    on_button_toggle()
+                if not line:
+                    break  # EOF: stdin kosong saat jalan via systemd, cegah busy-loop 100% CPU
+                on_button_toggle()
             except Exception:
                 break
 
